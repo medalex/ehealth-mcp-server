@@ -12,4 +12,6 @@ public enum AuditEventType
     [JsonStringEnumMemberName("http")] Http,
     [JsonStringEnumMemberName("tool_result")] ToolResult,
     [JsonStringEnumMemberName("done")] Done,
+    [JsonStringEnumMemberName("error")] Error,
+    [JsonStringEnumMemberName("end")] End,
 }

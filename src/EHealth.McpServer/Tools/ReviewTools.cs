@@ -16,6 +16,8 @@ namespace EHealth.McpServer.Tools;
 // when the server starts, so the agent can reach the records of no one else.
 // The review ends when the agent submits the review signal; the audit log then gets the done event with the signal
 // and every step. A tool error is answered as a tool result with isError, so that the agent can go on.
+// A failure of the environment (MFSSIA, a call that does not finish within ToolTimeout) is answered the same way, and
+// logged as an error event in place of the tool result.
 public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, GetRecordsTool recordsTool, AuditLogWriter auditLog,
     JsonSerializerOptions json)
 {
@@ -61,6 +63,10 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
            "source_id":{"type":"string"},"fact":{"type":"string"}},"required":["fact"],"additionalProperties":false}}}
         """;
 
+    // The agent runtime gives up on a tool call after 30 s. The server ends the call before, so that the log says
+    // why it failed.
+    public static readonly TimeSpan ToolTimeout = TimeSpan.FromSeconds(25);
+
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly List<ReviewStep> _steps = [];
     private JsonObject? _signal;
@@ -95,12 +101,12 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
     };
 
     // One tool call at a time: the steps of the review stay in the order of the calls.
-    public async Task<CallToolResult> CallAsync(CallToolRequestParams call, CancellationToken ct)
+    public async Task<CallToolResult> CallAsync(CallToolRequestParams call, string? requestId, CancellationToken ct)
     {
         await _gate.WaitAsync(ct);
         try
         {
-            return await RunAsync(call.Name, call.Arguments is null
+            return await RunAsync(call.Name, requestId, call.Arguments is null
                 ? null
                 : JsonSerializer.SerializeToNode(call.Arguments) as JsonObject, ct);
         }
@@ -110,40 +116,51 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
         }
     }
 
-    private async Task<CallToolResult> RunAsync(string tool, JsonObject? arguments, CancellationToken ct)
+    // Whether the agent has submitted the signal, and the number of tool calls so far.
+    public bool SignalSubmitted => _signal is not null;
+    public int Steps => _steps.Count;
+
+    private async Task<CallToolResult> RunAsync(string tool, string? requestId, JsonObject? arguments, CancellationToken ct)
     {
         var step = _steps.Count + 1;
-        await auditLog.WriteAsync(new ToolCallEvent(step, tool, arguments), ct);
+        await auditLog.WriteAsync(new ToolCallEvent(step, requestId, tool, arguments), ct);
 
         object result;
         RecordsEvidence? evidence = null;
         IReadOnlyList<RecordDocument> documents = [];
-        switch (tool)
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(ToolTimeout);
+        try
         {
-            case "get_policy":
-                result = await policyTool.RunAsync(Text(arguments?["medication"]) ?? "", ct);
-                break;
-            case "get_records":
-                var answer = await recordsTool.RunAsync(Text(arguments?["source_id"]) ?? "", ct);
-                result = answer.Result;
-                evidence = answer.Evidence;
-                documents = answer.Documents;
-                break;
-            case "submit_signal":
-                var missing = SignalValidator.Missing(arguments);
-                if (_signal is not null)
-                    result = new ToolError("The signal was already submitted");
-                else if (missing.Count > 0)
-                    result = new ToolError("Missing: " + string.Join(", ", missing));
-                else
-                {
-                    _signal = arguments!.DeepClone().AsObject();
-                    result = new SignalAccepted();
-                }
-                break;
-            default:
-                result = new ToolError($"Unknown tool '{tool}'");
-                break;
+            switch (tool)
+            {
+                case "get_policy":
+                    result = await policyTool.RunAsync(Text(arguments?["medication"]) ?? "", deadline.Token);
+                    break;
+                case "get_records":
+                    var answer = await recordsTool.RunAsync(Text(arguments?["source_id"]) ?? "", deadline.Token);
+                    result = answer.Result;
+                    evidence = answer.Evidence;
+                    documents = answer.Documents;
+                    break;
+                default:
+                    result = Submit(tool, arguments);
+                    break;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await Fail(step, tool, arguments, false, "The agent cancelled the call");
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return await Fail(step, tool, arguments, true, $"The call did not finish within {ToolTimeout.TotalSeconds:0} s");
+        }
+        catch (Exception e) when (e is HttpRequestException or InvalidOperationException or JsonException
+            or FormatException)
+        {
+            return await Fail(step, tool, arguments, false, e.Message);
         }
 
         var text = JsonSerializer.Serialize(result, result.GetType(), json);
@@ -165,6 +182,28 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
                 },
             });
         return new CallToolResult { Content = content, IsError = result is ToolError };
+    }
+
+    // submit_signal, or a tool that does not exist.
+    private object Submit(string tool, JsonObject? arguments)
+    {
+        if (tool != "submit_signal") return new ToolError($"Unknown tool '{tool}'");
+        var missing = SignalValidator.Missing(arguments);
+        if (_signal is not null) return new ToolError("The signal was already submitted");
+        if (missing.Count > 0) return new ToolError("Missing: " + string.Join(", ", missing));
+        _signal = arguments!.DeepClone().AsObject();
+        return new SignalAccepted();
+    }
+
+    // A call that failed because of the environment: logged as an error event, and answered to the agent as a tool
+    // error.
+    private async Task<CallToolResult> Fail(int step, string tool, JsonObject? arguments, bool timeout, string error)
+    {
+        var result = new ToolError($"The review service failed: {error}");
+        var text = JsonSerializer.Serialize(result, json);
+        _steps.Add(new ReviewStep(tool, arguments?.ToJsonString(), text, null));
+        await auditLog.WriteAsync(new ErrorEvent(step, tool, timeout, error), CancellationToken.None);
+        return new CallToolResult { Content = [new TextContentBlock { Text = text }], IsError = true };
     }
 
     private static string SignalSchemaFor(bool requiresEvidenceDeclaration)

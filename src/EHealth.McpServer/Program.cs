@@ -78,9 +78,13 @@ builder.Services.AddMcpServer(o =>
     })
     .WithStdioServerTransport()
     .WithListToolsHandler((ctx, ct) => ValueTask.FromResult(ctx.Services!.GetRequiredService<ReviewTools>().List()))
-    .WithCallToolHandler((ctx, ct) => new ValueTask<CallToolResult>(ctx.Services!.GetRequiredService<ReviewTools>().CallAsync(ctx.Params!, ct)));
+    .WithCallToolHandler((ctx, ct) => new ValueTask<CallToolResult>(ctx.Services!.GetRequiredService<ReviewTools>().CallAsync(ctx.Params!, ctx.JsonRpcRequest.Id.ToString(), ct)));
 
 var app = builder.Build();
-await app.Services.GetRequiredService<AuditLogWriter>().WriteAsync(StartEvent.For(review, sourceUrls.Keys));
+// Taken before the run: the services are disposed when it ends.
+var auditLog = app.Services.GetRequiredService<AuditLogWriter>();
+var tools = app.Services.GetRequiredService<ReviewTools>();
+await auditLog.WriteAsync(StartEvent.For(review, sourceUrls.Keys));
 await app.RunAsync();
+await auditLog.WriteAsync(new EndEvent(tools.SignalSubmitted, tools.Steps));
 return 0;
