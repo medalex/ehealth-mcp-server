@@ -7,7 +7,7 @@ namespace EHealth.McpServer.Validation;
 public static class StartupConfigValidator
 {
     public static IReadOnlyList<string> Validate(string? patientDid, string? physicianId, string? condition,
-        IReadOnlyDictionary<string, string> sourceUrls, string? mfssiaUrl)
+        IReadOnlyDictionary<string, string> sourceUrls, string? mfssiaUrl, string? signalStore)
     {
         var problems = new List<string>();
         if (!PatientDidValidator.IsValid(patientDid))
@@ -22,6 +22,8 @@ public static class StartupConfigValidator
             if (!IsHttpUrl(url)) problems.Add($"Sources:{id} must be an http or https URL");
         if (mfssiaUrl is not null && !IsHttpUrl(mfssiaUrl))
             problems.Add("MfssiaUrl must be an http or https URL");
+        if (string.IsNullOrWhiteSpace(signalStore))
+            problems.Add("Review:SignalStore is required when Review:AuditLog is not set");
         return problems;
     }
 

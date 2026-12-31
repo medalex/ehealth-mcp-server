@@ -18,6 +18,8 @@ using ModelContextProtocol.Protocol;
 //   Review:Condition    B, C1, C2 or C3 (default C3: the agent is told the state of each source and its reason)
 //   Review:RunId        the run under which MFSSIA records its access decisions (optional)
 //   Review:AuditLog     the file the audit log is appended to (optional; without it, only the service log)
+//   Review:SignalStore  the file the accepted signal is kept in (default: the audit log's path + .signal.json;
+//                       one of the two is required)
 //   MfssiaUrl           the MFSSIA API (default http://localhost:4000/api)
 //   Sources:<id>        the base URL of each source the review covers, by source id (the custodian id)
 // stdout carries the protocol, so every log goes to stderr.
@@ -36,7 +38,9 @@ var sourceUrls = config.GetSection("Sources").GetChildren()
     .ToDictionary(s => s.Key, s => s.Value!);
 var conditionText = config["Review:Condition"];
 var mfssiaUrl = config["MfssiaUrl"];
-var problems = StartupConfigValidator.Validate(patientDid, physicianId, conditionText, sourceUrls, mfssiaUrl);
+var auditPath = config["Review:AuditLog"];
+var signalStorePath = config["Review:SignalStore"] ?? (auditPath is null ? null : auditPath + ".signal.json");
+var problems = StartupConfigValidator.Validate(patientDid, physicianId, conditionText, sourceUrls, mfssiaUrl, signalStorePath);
 if (problems.Count > 0)
 {
     foreach (var p in problems) Console.Error.WriteLine(p);
@@ -45,7 +49,6 @@ if (problems.Count > 0)
 
 var condition = string.IsNullOrEmpty(conditionText) ? EvaluationCondition.C3 : Enum.Parse<EvaluationCondition>(conditionText, true);
 var review = new ReviewContext(patientDid!, physicianId!, config["Review:RunId"], condition);
-var auditPath = config["Review:AuditLog"];
 
 // How the objects of the server are written as JSON: the tool results to the agent, the events of the audit log,
 // the requests to MFSSIA. Names are camelCase unless a class names its fields itself (the tool results, in
@@ -68,7 +71,8 @@ builder.Services.AddSingleton(sp =>
     var http = sp.GetRequiredService<IHttpClientFactory>();
     var mfssia = new MfssiaClient(http.CreateClient("mfssia"), json);
     return new ReviewTools(review, new GetPolicyTool(mfssia),
-        new GetRecordsTool(mfssia, http.CreateClient("sources"), sourceUrls, review), sp.GetRequiredService<AuditLogWriter>(), json);
+        new GetRecordsTool(mfssia, http.CreateClient("sources"), sourceUrls, review),
+        new SubmitSignalTool(new SignalStore(signalStorePath!, json), json), sp.GetRequiredService<AuditLogWriter>(), json);
 });
 
 builder.Services.AddMcpServer(o =>
@@ -85,6 +89,7 @@ var app = builder.Build();
 var auditLog = app.Services.GetRequiredService<AuditLogWriter>();
 var tools = app.Services.GetRequiredService<ReviewTools>();
 await auditLog.WriteAsync(StartEvent.For(review, sourceUrls.Keys));
+await tools.RecoverAsync(AuditLogHistory.Read(auditPath, json));
 await app.RunAsync();
 await auditLog.WriteAsync(new EndEvent(tools.SignalSubmitted, tools.Steps));
 return 0;

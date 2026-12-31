@@ -2,4 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/EHealth.McpServer/EHealth.McpServer.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/EHealth.McpServer.Tests/EHealth.McpServer.Tests.csproj" />
+  </Folder>
 </Solution>

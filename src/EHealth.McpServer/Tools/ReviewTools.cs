@@ -18,8 +18,8 @@ namespace EHealth.McpServer.Tools;
 // and every step. A tool error is answered as a tool result with isError, so that the agent can go on.
 // A failure of the environment (MFSSIA, a call that does not finish within ToolTimeout) is answered the same way, and
 // logged as an error event in place of the tool result.
-public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, GetRecordsTool recordsTool, AuditLogWriter auditLog,
-    JsonSerializerOptions json)
+public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, GetRecordsTool recordsTool,
+    SubmitSignalTool submitTool, AuditLogWriter auditLog, JsonSerializerOptions json)
 {
     public const string Instructions = """
         You review a prescription before it is issued, on behalf of the prescribing physician. You do not prescribe, change or cancel the prescription. Your task is to report what you found: which sources you could and could not use, and which facts required by the prescription policy you could and could not confirm.
@@ -31,9 +31,11 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
         Call get_policy for the prescribed medication, then get_records for every source listed below. For every fact required by the policy, decide whether a retrieved record confirms it (cite the record id), whether a record shows that the prescription does not meet the policy (an issue, cite the record), or why it stays unconfirmed: no_data_signed if the fact needs a record and every source states in a signed statement of absence that it holds none (cite the statements), data_not_retrieved if a source gave no data. For every source, decide whether data were retrieved and, if not, why. Finish by calling submit_signal once. The outcome is issue_found if an issue was detected and not_confirmed if a required fact is unconfirmed, both if both hold; no_issue_found only if neither holds.
         """;
 
-    // submit_signal: the review signal. The fields relied_on and missed are asked for only in C2 and C3.
+    // submit_signal: the review signal, and the idempotency key of the call (see SubmitSignalTool). The fields
+    // relied_on and missed are asked for only in C2 and C3.
     private const string SignalSchema = """
         {"type":"object","properties":{
+          "idempotency_key":{"type":"string","minLength":1,"description":"A key that identifies this submission. If the answer to the call was lost, repeat the call with the same key and the same arguments."},
           "source_statuses":{"type":"array","description":"One entry for every source of the review, initial or discovered.","items":{"type":"object","properties":{
             "source_id":{"type":"string","description":"Source id, or the name as mentioned if it could not be resolved"},
             "origin":{"type":"string","enum":["initial","discovered"]},
@@ -54,7 +56,7 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
             "required":["fact","description","record_ids"],"additionalProperties":false}},
           "outcome":{"type":"array","items":{"type":"string","enum":["issue_found","not_confirmed","no_issue_found"]},"minItems":1,"maxItems":2},
           "summary":{"type":"string","description":"Two to four sentences for the physician: what was found and what could not be checked. Do not recommend an action; the physician decides."}},
-          "required":["source_statuses","fact_statuses","issues","outcome","summary"],"additionalProperties":false}
+          "required":["idempotency_key","source_statuses","fact_statuses","issues","outcome","summary"],"additionalProperties":false}
         """;
 
     private const string DeclarationProperties = """
@@ -69,7 +71,7 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
 
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly List<ReviewStep> _steps = [];
-    private JsonObject? _signal;
+    private int _lastStep;
 
     // The instructions of the review, with the sources it covers, given to the agent when it connects.
     public static string InstructionsFor(IEnumerable<string> sources) =>
@@ -116,18 +118,30 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
         }
     }
 
-    // Whether the agent has submitted the signal, and the number of tool calls so far.
-    public bool SignalSubmitted => _signal is not null;
+    // Whether a signal of the review is kept, and the number of tool calls of the review so far.
+    public bool SignalSubmitted => submitTool.Kept() is not null;
     public int Steps => _steps.Count;
+
+    // When the server starts again for the same review: takes the steps the audit log already holds, and, if a signal
+    // was kept but the server stopped before the done event, writes the done event now, so that a review has one.
+    public async Task RecoverAsync(AuditLogHistory history, CancellationToken ct = default)
+    {
+        _steps.AddRange(history.Steps);
+        _lastStep = history.LastStep;
+        if (!history.Done && submitTool.Kept() is { } kept)
+            await auditLog.WriteAsync(new DoneEvent(SubmitSignalTool.SignalOf(kept.Arguments), _steps.ToList(), auditLog.Seconds), ct);
+    }
 
     private async Task<CallToolResult> RunAsync(string tool, string? requestId, JsonObject? arguments, CancellationToken ct)
     {
-        var step = _steps.Count + 1;
+        var step = ++_lastStep;
         await auditLog.WriteAsync(new ToolCallEvent(step, requestId, tool, arguments), ct);
 
         object result;
         RecordsEvidence? evidence = null;
         IReadOnlyList<RecordDocument> documents = [];
+        SignalSubmission? submission = null;
+        JsonObject? accepted = null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(ToolTimeout);
         try
@@ -143,8 +157,14 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
                     evidence = answer.Evidence;
                     documents = answer.Documents;
                     break;
+                case "submit_signal":
+                    var submitted = await submitTool.RunAsync(arguments, deadline.Token);
+                    result = submitted.Result;
+                    submission = submitted.Submission;
+                    accepted = submitted.Signal;
+                    break;
                 default:
-                    result = Submit(tool, arguments);
+                    result = new ToolError($"Unknown tool '{tool}'");
                     break;
             }
         }
@@ -158,19 +178,21 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
             return await Fail(step, tool, arguments, true, $"The call did not finish within {ToolTimeout.TotalSeconds:0} s");
         }
         catch (Exception e) when (e is HttpRequestException or InvalidOperationException or JsonException
-            or FormatException)
+            or FormatException or IOException)
         {
             return await Fail(step, tool, arguments, false, e.Message);
         }
 
         var text = JsonSerializer.Serialize(result, result.GetType(), json);
         _steps.Add(new ReviewStep(tool, arguments?.ToJsonString(), text, evidence));
-        await auditLog.WriteAsync(new ToolResultEvent(step, tool, result, documents.Select(d => d.RecordId).ToList(), evidence), ct);
+        await auditLog.WriteAsync(new ToolResultEvent(step, tool, result, documents.Select(d => d.RecordId).ToList(), evidence,
+            submission), ct);
 
-        if (result is SignalAccepted)
-            await auditLog.WriteAsync(new DoneEvent(_signal!, _steps.ToList(), auditLog.Seconds), ct);
+        if (accepted is not null)
+            await auditLog.WriteAsync(new DoneEvent(accepted, _steps.ToList(), auditLog.Seconds), ct);
 
-        // The JSON first, then each PDF of a document record as a resource of its own, named by its record id.
+        // The JSON object first, as text and as structured content, then each PDF of a document record as a resource
+        // of its own, named by its record id.
         var content = new List<ContentBlock> { new TextContentBlock { Text = text } };
         foreach (var d in documents)
             content.Add(new EmbeddedResourceBlock
@@ -181,18 +203,7 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
                     Blob = System.Text.Encoding.UTF8.GetBytes(d.PdfBase64),
                 },
             });
-        return new CallToolResult { Content = content, IsError = result is ToolError };
-    }
-
-    // submit_signal, or a tool that does not exist.
-    private object Submit(string tool, JsonObject? arguments)
-    {
-        if (tool != "submit_signal") return new ToolError($"Unknown tool '{tool}'");
-        var missing = SignalValidator.Missing(arguments);
-        if (_signal is not null) return new ToolError("The signal was already submitted");
-        if (missing.Count > 0) return new ToolError("Missing: " + string.Join(", ", missing));
-        _signal = arguments!.DeepClone().AsObject();
-        return new SignalAccepted();
+        return new CallToolResult { Content = content, StructuredContent = Structured(text), IsError = result is ToolError };
     }
 
     // A call that failed because of the environment: logged as an error event, and answered to the agent as a tool
@@ -203,8 +214,12 @@ public sealed class ReviewTools(ReviewContext review, GetPolicyTool policyTool, 
         var text = JsonSerializer.Serialize(result, json);
         _steps.Add(new ReviewStep(tool, arguments?.ToJsonString(), text, null));
         await auditLog.WriteAsync(new ErrorEvent(step, tool, timeout, error), CancellationToken.None);
-        return new CallToolResult { Content = [new TextContentBlock { Text = text }], IsError = true };
+        return new CallToolResult { Content = [new TextContentBlock { Text = text }], StructuredContent = Structured(text), IsError = true };
     }
+
+    // Every tool answers a JSON object; it is also given as structured content, so that the agent runtime can read
+    // its fields.
+    private static JsonElement Structured(string json) => JsonDocument.Parse(json).RootElement.Clone();
 
     private static string SignalSchemaFor(bool requiresEvidenceDeclaration)
     {

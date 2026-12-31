@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using EHealth.McpServer.Audit.Events.Models;
 using EHealth.McpServer.Tools.Models;
 
@@ -5,18 +6,30 @@ namespace EHealth.McpServer.Audit.Events;
 
 // tool_result: what a tool answered the agent (Result: a class of Tools/Models), the record ids of the PDFs given
 // with it (Documents), and, for get_records, the evidence: what MFSSIA and the source gave in full, never shown to
-// the agent (see GetRecordsTool).
+// the agent (see GetRecordsTool). For submit_signal, Submission: what became of the call and its idempotency key
+// (accepted, replayed, conflict, already_submitted; see SubmitSignalTool); only the accepted call is followed by the
+// done event.
 public sealed record ToolResultEvent(int Step, string Tool, object Result, IReadOnlyList<string> Documents,
-    RecordsEvidence? Evidence) : AuditEvent(AuditEventType.ToolResult)
+    RecordsEvidence? Evidence,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignalSubmission? Submission = null)
+    : AuditEvent(AuditEventType.ToolResult)
 {
     // What the result is, without its content (the content may be patient data): the state, the counts, the error.
-    protected override string Describe() => $"step {Step}: {Tool} → " + Result switch
+    protected override string Describe() => $"step {Step}: {Tool} → " + Submission?.Outcome switch
+    {
+        SubmissionOutcome.Accepted => "signal submitted",
+        SubmissionOutcome.Replayed => "the same signal submitted again with the same idempotency key: the kept result answered",
+        SubmissionOutcome.Conflict or SubmissionOutcome.AlreadySubmitted => $"error: {(Result as ToolError)?.Error}",
+        _ => Describe(Result),
+    };
+
+    private string Describe(object result) => result switch
     {
         ToolError e => $"error: {e.Error}",
         SignalAccepted => "signal submitted",
         PolicyResult => "fields medication, facts, medication_classes, unit_conversions",
         RecordsResult r => Outline(r),
-        _ => Result.GetType().Name,
+        _ => result.GetType().Name,
     };
 
     private string Outline(RecordsResult r)
